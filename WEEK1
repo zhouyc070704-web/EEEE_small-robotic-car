@@ -1,0 +1,59 @@
+#include <LiquidCrystal.h>
+
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+
+
+const int ENA = 3;
+const int in1 = A1;
+const int in2 = A2;
+const int in3 = A3;
+const int in4 = A4;
+const int ENB = 11;
+
+void setup() {
+  lcd.begin(16, 2);
+  
+  pinMode(ENA,OUTPUT);
+  pinMode(in1, OUTPUT);
+  pinMode(in2, OUTPUT);
+  pinMode(in3, OUTPUT);
+  pinMode(in4, OUTPUT);
+  pinMode(ENB,OUTPUT);
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Robot Ready!");
+  delay(1000);
+}
+
+void loop() {
+  // --- step 1 :car forward---
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Status: Moving");
+  lcd.setCursor(0, 1);
+  lcd.print("Forward 10s");
+
+  digitalWrite(in1, LOW);
+  digitalWrite(in2, HIGH);
+  digitalWrite(in3, LOW);
+  digitalWrite(in4, HIGH);
+  
+  delay(10000); // continue 10s
+
+  // --- step 2 : stop car ---
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Status: Stopped");
+  lcd.setCursor(0, 1);
+  lcd.print("Task Finished");
+
+  digitalWrite(in1, LOW);
+  digitalWrite(in2, LOW);
+  digitalWrite(in3, LOW);
+  digitalWrite(in4, LOW);
+
+  while (true) {
+    // stay stop
+  }
+}
