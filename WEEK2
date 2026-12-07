@@ -1,0 +1,212 @@
+#include <LiquidCrystal.h>
+
+// 1. Initialize LCD screen 
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+
+// 2. Motor PWM speed control pins and direction pins
+const int ENA = 11;  // Left wheel speed PWM
+const int ENB = 3;   // Right wheel speed PWM
+const int IN1 = A1;
+const int IN2 = A2;
+const int IN3 = A3;
+const int IN4 = A4;
+
+// 3. Three IR sensor pins (Left, Middle, Right)
+const int leftSensor  = 12;
+const int midSensor   = A5;
+const int rightSensor = 13;
+
+// 4. Single encoder pin (Hardware Interrupt 0)
+const int encoderPin = 2;
+volatile long pulseCount = 0;
+
+// 5. Wheel parameters (Diameter 3cm -> Circumference ~9.42cm; 20 pulses per encoder revolution)
+const float wheelCircumference = 9.42;
+const int pulsesPerRevolution  = 20;
+
+// 6. Speed and turn-hold duration parameters (0~255, fine-tune as needed)
+const int forwardSpeed = 90;
+const int turnSpeed    = 165;
+const unsigned long turnHoldMs = 35; // Duration to continue turning when signal flashes briefly (ms)
+
+unsigned long turnEndTime = 0;
+char currentTurnDir = 'N'; // 'L' = Left turn, 'R' = Right turn, 'N' = None
+bool straightNext101 = false; // Whether the next 101 goes straight after each 111
+
+// Time tracking variables
+unsigned long runStartTime = 0;
+unsigned long finalElapsedMs = 0;
+bool timerStarted = false;
+bool hasFinalTime = false;
+
+void setup() {
+  pinMode(ENA, OUTPUT);
+  pinMode(ENB, OUTPUT);
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+
+  pinMode(leftSensor, INPUT);
+  pinMode(midSensor, INPUT);
+  pinMode(rightSensor, INPUT);
+  pinMode(encoderPin, INPUT);
+
+  attachInterrupt(digitalPinToInterrupt(encoderPin), countPulse, RISING);
+
+  lcd.begin(16, 2);
+  lcd.clear();
+  lcd.print("Turn Hold Ready");
+  delay(800);
+}
+
+void loop() {
+  // Read the three IR sensor logic levels (corresponds to L, M, R on LCD)
+  int lVal = digitalRead(leftSensor);
+  int mVal = digitalRead(midSensor);
+  int rVal = digitalRead(rightSensor);
+
+  unsigned long now = millis();
+
+  bool is111 = (lVal == 1 && mVal == 1 && rVal == 1);
+  bool is101 = (lVal == 1 && mVal == 0 && rVal == 1);
+
+  // Whenever 111 is detected, mark "next 101 goes straight"
+  if (is111) {
+    straightNext101 = true;
+  }
+
+  // Left turn conditions: 110, 100, and 101 when not going straight after 111
+  bool isLeft101 = (is101 && !straightNext101);
+  bool isLeftCond = ((lVal == 1 && mVal == 1 && rVal == 0) ||
+                     (lVal == 1 && mVal == 0 && rVal == 0) ||
+                     isLeft101);
+
+  // Right turn conditions: 001, 011
+  bool isRightCond = ((lVal == 0 && mVal == 0 && rVal == 1) ||
+                      (lVal == 0 && mVal == 1 && rVal == 1));
+
+  // If a new left or right turn signal is detected, refresh the hold end time
+  if (isLeftCond) {
+    currentTurnDir = 'L';
+    turnEndTime = now + turnHoldMs;
+  } else if (isRightCond) {
+    currentTurnDir = 'R';
+    turnEndTime = now + turnHoldMs;
+  }
+
+  bool isMoving = false;
+
+  // 1. If still within the turn-hold duration, prioritize continuing the turn (even if sensors flash briefly)
+  if (currentTurnDir != 'N' && now < turnEndTime) {
+    if (currentTurnDir == 'L') {
+      turnLeft(turnSpeed);
+    } else {
+      turnRight(turnSpeed);
+    }
+    isMoving = true;
+  }
+  // 2. After turn-hold duration ends, resume normal state evaluation
+  else {
+    currentTurnDir = 'N';
+
+    // Go straight on 111, or the first 101 after 111 (consuming that straight-pass opportunity)
+    if (is111) {
+      moveForward(forwardSpeed);
+      isMoving = true;
+    } else if (is101 && straightNext101) {
+      moveForward(forwardSpeed);
+      straightNext101 = false;
+      isMoving = true;
+    }
+    // Stop: 010 or other unspecified states
+    else {
+      stopCar();
+      isMoving = false;
+    }
+  }
+
+  // Record movement time and final elapsed time upon stopping
+  if (isMoving) {
+    if (!timerStarted) {
+      runStartTime = now;
+      timerStarted = true;
+    }
+    finalElapsedMs = now - runStartTime;
+    hasFinalTime = false;
+  } else if (timerStarted && !hasFinalTime) {
+    finalElapsedMs = now - runStartTime;
+    hasFinalTime = true;
+  }
+
+  float displayTimeSec = finalElapsedMs / 1000.0;
+
+  // Safely read pulse count and calculate distance traveled (unit: cm)
+  noInterrupts();
+  long currentPulses = pulseCount;
+  interrupts();
+  float distanceCm = ((float)currentPulses / pulsesPerRevolution) * wheelCircumference;
+
+  // LCD Row 1: Display distance traveled and final/current time (fits within 16 characters)
+  lcd.setCursor(0, 0);
+  lcd.print("D:");
+  lcd.print(distanceCm, 1);
+  lcd.print(" ");
+  lcd.print(hasFinalTime ? "FT:" : "T:");
+  lcd.print(displayTimeSec, 1);
+  lcd.print("s   ");
+
+  // LCD Row 2: Display L / M / R logic levels and running status
+  lcd.setCursor(0, 1);
+  lcd.print("L:"); lcd.print(lVal);
+  lcd.print(" M:"); lcd.print(mVal);
+  lcd.print(" R:"); lcd.print(rVal);
+  lcd.print(isMoving ? " RUN" : " STP");
+
+  delay(80);
+}
+
+// Encoder interrupt counter
+void countPulse() {
+  pulseCount++;
+}
+
+// Move forward
+void moveForward(int spd) {
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, HIGH);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, HIGH);
+  analogWrite(ENA, spd);
+  analogWrite(ENB, spd);
+}
+
+// Stop motors
+void stopCar() {
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, LOW);
+  analogWrite(ENA, 0);
+  analogWrite(ENB, 0);
+}
+
+// Turn left: left wheels reverse, right wheels forward
+void turnLeft(int spd) {
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, HIGH);
+  digitalWrite(IN3, HIGH);
+  digitalWrite(IN4, LOW);
+  analogWrite(ENA, spd);
+  analogWrite(ENB, spd);
+}
+
+// Turn right: left wheels forward, right wheels reverse
+void turnRight(int spd) {
+  digitalWrite(IN1, HIGH);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, HIGH);
+  analogWrite(ENA, spd);
+  analogWrite(ENB, spd);
+}
