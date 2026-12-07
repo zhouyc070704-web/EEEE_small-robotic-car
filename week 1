@@ -1,0 +1,60 @@
+#include <LiquidCrystal.h>
+
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+
+// 定义 L298N 电机驱动控制引脚
+const int ENA = 3;
+const int in1 = A1; 
+const int in2 = A2;
+const int in3 = A3;
+const int in4 = A4;
+const int ENB = 2;
+
+void setup() {
+  // set row and column on lcd
+  lcd.begin(16, 2);
+  
+  pinMode(ENA,OUTPUT);
+  pinMode(in1, OUTPUT);
+  pinMode(in2, OUTPUT);
+  pinMode(in3, OUTPUT);
+  pinMode(in4, OUTPUT);
+  pinMode(ENB,OUTPUT);
+
+  // set "ready" at start on lcd
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Robot Ready!");
+  delay(1000);
+}
+
+void loop() {
+  // --- step 1 : car forward ---
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Status: Moving");
+  lcd.setCursor(0, 1);
+  lcd.print("Forward 10s");
+
+  digitalWrite(in1, HIGH);
+  digitalWrite(in2, LOW);
+  digitalWrite(in3, HIGH);
+  digitalWrite(in4, LOW);
+  
+  delay(10000); // take 10s
+
+  // --- step 2 :stop car---
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Status: Stopped");
+  lcd.setCursor(0, 1);
+  lcd.print("Task Finished");
+
+  digitalWrite(in1, LOW);
+  digitalWrite(in2, LOW);
+  digitalWrite(in3, LOW);
+  digitalWrite(in4, LOW);
+
+  while (true) {
+  }
+}
