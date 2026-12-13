@@ -1,0 +1,407 @@
+#include <LiquidCrystal.h>
+#include <Wire.h>
+
+// 1. Initialize LCD screen (Standard Keypad Shield)
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+
+// 2. Motor PWM speed control pins and direction pins
+const int ENA = 11;  // Left wheel speed PWM
+const int ENB = 3;   // Right wheel speed PWM
+const int IN1 = A1;
+const int IN2 = A2;
+const int IN3 = 12;
+const int IN4 = 13;
+
+// 3. Single encoder pin (Hardware Interrupt 0)
+const int encoderPin = 2;
+volatile long pulseCount = 0;
+
+// 4. Wheel parameters (3cm diameter -> ~9.42cm circumference; 20 pulses per encoder revolution)
+const float wheelCircumference = 9.42;
+const int pulsesPerRevolution  = 20;
+
+// 5. Speed parameters (0~255)
+const int forwardSpeed = 140;  // Uniform forward speed
+const int climbSpeedENA = 220; // ENA (left wheel) speed used only while climbing
+const int climbSpeedENB = 230; // ENB (right wheel) speed used only while climbing
+const int spinSpeedENA = 200;  // Spin-in-place ENA (left wheel) speed
+const int spinSpeedENB = 200;  // Spin-in-place ENB (right wheel) speed
+
+// 6. MPU6050 gentle ramp, level drive-forward, crest pause, and spin parameters
+int mpuAddr = 0x68;
+bool mpuOk = false;
+const float ACCEL_SCALE = 16384.0;
+const float GYRO_SCALE  = 131.0;
+
+// If a full turn measures 300 deg in testing, set yawScale to 360.0 / 300.0 = 1.2
+const float yawScale = 1.0;
+
+float gyroBiasX = 0.0, gyroBiasZ = 0.0;
+float pitchDeg = 0.0;               // Pitch angle (deg): positive when climbing uphill
+float maxClimbPitchDeg = 0.0;       // Peak pitch angle recorded during a climb (deg)
+float finalMaxClimbPitchDeg = 0.0;  // Locked final peak climb angle after climbing ends (deg)
+bool hasFinalClimbPitch = false;
+
+float spinYawDeg = 0.0;             // Cumulative absolute yaw angle during spin (deg)
+
+const float CLIMB_ENTER_DEG = 6.0;  // Pitch threshold to enter climbing state on a gentle slope
+const float LEVEL_TOP_DEG   = 2.5;  // Pitch threshold for detecting level ground after climbing
+const unsigned long MIN_CLIMB_MS = 300;       // Minimum duration to confirm a valid climb
+const unsigned long LEVEL_FWD_MS = 470;       // Forward drive duration after detecting level ground before pausing
+const unsigned long TOP_PAUSE_MS = 2000;      // Pause duration at the top (2 seconds)
+const unsigned long SPIN_TIMEOUT_MS = 11000;  // Timeout safety limit for 360-degree spin
+
+enum CarMode {
+  MODE_FWD_PRE,
+  MODE_CLIMB,
+  MODE_LEVEL_FWD_1S,
+  MODE_TOP_PAUSE,
+  MODE_SPIN_360,
+  MODE_FWD_AFTER
+};
+
+CarMode mode = MODE_FWD_PRE;
+
+unsigned long climbStartTime = 0;
+bool climbConfirmed = false;
+unsigned long levelFwdStartTime = 0;
+unsigned long topPauseStartTime = 0;
+unsigned long spinStartTime = 0;
+unsigned long lastMpuMicros = 0;
+
+// Time tracking variables
+unsigned long runStartTime = 0;
+unsigned long finalElapsedMs = 0;
+bool timerStarted = false;
+bool hasFinalTime = false;
+
+void lockClimbMaxPitch() {
+  if (maxClimbPitchDeg > finalMaxClimbPitchDeg) {
+    finalMaxClimbPitchDeg = maxClimbPitchDeg;
+  }
+  if (maxClimbPitchDeg > 0.0 || climbConfirmed) {
+    hasFinalClimbPitch = true;
+  }
+}
+
+void setup() {
+  pinMode(ENA, OUTPUT);
+  pinMode(ENB, OUTPUT);
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+  pinMode(encoderPin, INPUT);
+
+  attachInterrupt(digitalPinToInterrupt(encoderPin), countPulse, RISING);
+
+  lcd.begin(16, 2);
+  lcd.clear();
+  lcd.print("Check MPU6050...");
+
+  mpuOk = initMPU6050();
+  if (!mpuOk) {
+    lcd.setCursor(0, 1);
+    lcd.print("MPU ERR! 0x68/69");
+    while (true) {}
+  }
+
+  calibrateGyro();
+  lastMpuMicros = micros();
+
+  lcd.clear();
+  lcd.print("MPU Ready!");
+  delay(600);
+}
+
+void loop() {
+  unsigned long now = millis();
+  updateMPU6050();
+
+  // If pitch is negative when the nose pitches up, change the next line to: float effectivePitch = -pitchDeg;
+  float effectivePitch = pitchDeg;
+
+  bool isMoving = false;
+
+  if (mode == MODE_LEVEL_FWD_1S) {
+    moveForward(forwardSpeed, forwardSpeed);
+    isMoving = true;
+
+    if ((now - levelFwdStartTime) >= LEVEL_FWD_MS) {
+      stopCar();
+      mode = MODE_TOP_PAUSE;
+      topPauseStartTime = now;
+      isMoving = false;
+    }
+  } else if (mode == MODE_TOP_PAUSE) {
+    stopCar();
+    isMoving = false;
+
+    if ((now - topPauseStartTime) >= TOP_PAUSE_MS) {
+      mode = MODE_SPIN_360;
+      spinStartTime = now;
+      spinYawDeg = 0.0;
+      turnRight(spinSpeedENA, spinSpeedENB);
+      isMoving = true;
+    }
+  } else if (mode == MODE_SPIN_360) {
+    turnRight(spinSpeedENA, spinSpeedENB);
+    isMoving = true;
+
+    if (spinYawDeg >= 355.0 || (now - spinStartTime) >= SPIN_TIMEOUT_MS) {
+      stopCar();
+      mode = MODE_FWD_AFTER;
+      climbConfirmed = false;
+      moveForward(forwardSpeed, forwardSpeed);
+      isMoving = true;
+    }
+  } else {
+    if (effectivePitch >= CLIMB_ENTER_DEG) {
+      if (mode != MODE_CLIMB) {
+        mode = MODE_CLIMB;
+        climbStartTime = now;
+        climbConfirmed = false;
+        maxClimbPitchDeg = effectivePitch;
+      } else if (effectivePitch > maxClimbPitchDeg) {
+        maxClimbPitchDeg = effectivePitch;
+      }
+
+      if (effectivePitch > finalMaxClimbPitchDeg) {
+        finalMaxClimbPitchDeg = effectivePitch;
+      }
+
+      if ((now - climbStartTime) >= MIN_CLIMB_MS) {
+        climbConfirmed = true;
+      }
+    } else if (mode == MODE_CLIMB && climbConfirmed && effectivePitch <= LEVEL_TOP_DEG) {
+      lockClimbMaxPitch();
+      mode = MODE_LEVEL_FWD_1S;
+      levelFwdStartTime = now;
+      moveForward(forwardSpeed, forwardSpeed);
+      isMoving = true;
+    } else if (mode == MODE_CLIMB && !climbConfirmed && effectivePitch < (CLIMB_ENTER_DEG - 2.0)) {
+      lockClimbMaxPitch();
+      mode = MODE_FWD_AFTER;
+    }
+
+    if (mode == MODE_FWD_PRE || mode == MODE_CLIMB || mode == MODE_FWD_AFTER) {
+      if (mode == MODE_CLIMB) {
+        moveForward(climbSpeedENA, climbSpeedENB);
+      } else {
+        moveForward(forwardSpeed, forwardSpeed);
+      }
+      isMoving = true;
+    }
+  }
+
+  if (isMoving) {
+    if (!timerStarted) {
+      runStartTime = now;
+      timerStarted = true;
+    }
+    finalElapsedMs = now - runStartTime;
+    hasFinalTime = false;
+  } else if (timerStarted && !hasFinalTime) {
+    finalElapsedMs = now - runStartTime;
+    hasFinalTime = true;
+  }
+
+  float displayTimeSec = finalElapsedMs / 1000.0;
+
+  noInterrupts();
+  long currentPulses = pulseCount;
+  interrupts();
+  float distanceCm = ((float)currentPulses / pulsesPerRevolution) * wheelCircumference;
+
+  // LCD Row 1: Distance and time / pause countdown / spin angle
+  lcd.setCursor(0, 0);
+  lcd.print("D:");
+  lcd.print(distanceCm, 0);
+  lcd.print("cm ");
+  if (mode == MODE_TOP_PAUSE) {
+    float remSec = (TOP_PAUSE_MS - (now - topPauseStartTime)) / 1000.0;
+    if (remSec < 0) remSec = 0;
+    lcd.print("PS:");
+    lcd.print(remSec, 1);
+    lcd.print("s  ");
+  } else if (mode == MODE_SPIN_360) {
+    lcd.print("360:");
+    lcd.print((int)spinYawDeg);
+    lcd.print("   ");
+  } else {
+    lcd.print(hasFinalTime ? "FT:" : "T:");
+    lcd.print(displayTimeSec, 1);
+    lcd.print("s  ");
+  }
+
+  // LCD Row 2: Current pitch P + max climb pitch MP
+  float shownMaxPitch = (mode == MODE_CLIMB) ? maxClimbPitchDeg : finalMaxClimbPitchDeg;
+  lcd.setCursor(0, 1);
+  lcd.print("P:");
+  lcd.print(effectivePitch, 1);
+  lcd.print(" ");
+  if (mode == MODE_CLIMB || hasFinalClimbPitch) {
+    lcd.print("MP:");
+    lcd.print(shownMaxPitch, 1);
+    lcd.print("  ");
+  } else if (mode == MODE_LEVEL_FWD_1S) {
+    lcd.print("1S    ");
+  } else if (mode == MODE_TOP_PAUSE) {
+    lcd.print("PAU   ");
+  } else if (mode == MODE_SPIN_360) {
+    lcd.print("360   ");
+  } else {
+    lcd.print("FWD   ");
+  }
+
+  delay(30);
+}
+
+bool checkMpuAddr(int addr) {
+  Wire.beginTransmission(addr);
+  return (Wire.endTransmission(true) == 0);
+}
+
+bool initMPU6050() {
+  Wire.begin();
+  if (checkMpuAddr(0x68)) {
+    mpuAddr = 0x68;
+  } else if (checkMpuAddr(0x69)) {
+    mpuAddr = 0x69;
+  } else {
+    return false;
+  }
+
+  // Wake up and enable Digital Low-Pass Filter (DLPF = 3, ~44Hz bandwidth to suppress high-frequency vibration and motor noise)
+  Wire.beginTransmission(mpuAddr);
+  Wire.write(0x6B);
+  Wire.write(0x00);
+  if (Wire.endTransmission(true) != 0) return false;
+
+  Wire.beginTransmission(mpuAddr);
+  Wire.write(0x1A); // CONFIG: DLPF_CFG = 3
+  Wire.write(0x03);
+  Wire.endTransmission(true);
+
+  Wire.beginTransmission(mpuAddr);
+  Wire.write(0x1B); // GYRO_CONFIG: +/-250 deg/s
+  Wire.write(0x00);
+  Wire.endTransmission(true);
+
+  Wire.beginTransmission(mpuAddr);
+  Wire.write(0x1C); // ACCEL_CONFIG: +/-2g
+  Wire.write(0x00);
+  Wire.endTransmission(true);
+
+  return true;
+}
+
+void calibrateGyro() {
+  const int samples = 200;
+  long sumGx = 0, sumGz = 0;
+
+  for (int i = 0; i < samples; i++) {
+    int16_t ax, ay, az, gx, gy, gz;
+    readRawMPU(ax, ay, az, gx, gy, gz);
+    sumGx += gx;
+    sumGz += gz;
+    delay(5);
+  }
+  gyroBiasX = (float)sumGx / samples;
+  gyroBiasZ = (float)sumGz / samples;
+
+  int16_t ax, ay, az, gx, gy, gz;
+  readRawMPU(ax, ay, az, gx, gy, gz);
+  float fax = ax / ACCEL_SCALE;
+  float fay = ay / ACCEL_SCALE;
+  float faz = az / ACCEL_SCALE;
+  pitchDeg = atan2(fax, sqrt(fay * fay + faz * faz)) * 180.0 / PI;
+}
+
+void readRawMPU(int16_t &ax, int16_t &ay, int16_t &az,
+                int16_t &gx, int16_t &gy, int16_t &gz) {
+  Wire.beginTransmission(mpuAddr);
+  Wire.write(0x3B);
+  Wire.endTransmission(false);
+  Wire.requestFrom(mpuAddr, 14, true);
+
+  ax = (Wire.read() << 8) | Wire.read();
+  ay = (Wire.read() << 8) | Wire.read();
+  az = (Wire.read() << 8) | Wire.read();
+  Wire.read(); Wire.read();
+  gx = (Wire.read() << 8) | Wire.read();
+  gy = (Wire.read() << 8) | Wire.read();
+  gz = (Wire.read() << 8) | Wire.read();
+}
+
+void updateMPU6050() {
+  unsigned long nowMicros = micros();
+  float dt = (nowMicros - lastMpuMicros) / 1000000.0;
+  lastMpuMicros = nowMicros;
+  if (dt <= 0.0 || dt > 0.2) dt = 0.02;
+
+  int16_t ax, ay, az, gx, gy, gz;
+  readRawMPU(ax, ay, az, gx, gy, gz);
+
+  float fax = ax / ACCEL_SCALE;
+  float fay = ay / ACCEL_SCALE;
+  float faz = az / ACCEL_SCALE;
+
+  // When total acceleration magnitude is close to 1g, linear acceleration disturbance is small and can gently correct pitch
+  float accelMag = sqrt(fax * fax + fay * fay + faz * faz);
+  float accelPitch = atan2(fax, sqrt(fay * fay + faz * faz)) * 180.0 / PI;
+
+  float gyroRateX = (gx - gyroBiasX) / GYRO_SCALE;
+  float gyroRateZ = (gz - gyroBiasZ) / GYRO_SCALE;
+
+  // Do not let accelerometer disturb pitch while spinning; during linear motion, adjust accelerometer weight by acceleration magnitude
+  float alpha = 0.985;
+  if (mode == MODE_SPIN_360 || fabs(accelMag - 1.0) > 0.15) {
+    alpha = 1.0; // Pure gyro integration to avoid pitch drift from rotation or acceleration/braking vibration
+  }
+  pitchDeg = alpha * (pitchDeg + gyroRateX * dt) + (1.0 - alpha) * accelPitch;
+
+  if (mode == MODE_SPIN_360) {
+    spinYawDeg += fabs(gyroRateZ) * dt * yawScale;
+  }
+}
+
+void countPulse() {
+  pulseCount++;
+}
+
+void moveForward(int spdA, int spdB) {
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, HIGH);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, HIGH);
+  analogWrite(ENA, spdA);
+  analogWrite(ENB, spdB);
+}
+
+void stopCar() {
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, LOW);
+  analogWrite(ENA, 0);
+  analogWrite(ENB, 0);
+}
+
+void turnLeft(int spdA, int spdB) {
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, HIGH);
+  digitalWrite(IN3, HIGH);
+  digitalWrite(IN4, LOW);
+  analogWrite(ENA, spdA);
+  analogWrite(ENB, spdB);
+}
+
+void turnRight(int spdA, int spdB) {
+  digitalWrite(IN1, HIGH);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, HIGH);
+  analogWrite(ENA, spdA);
+  analogWrite(ENB, spdB);
+}
